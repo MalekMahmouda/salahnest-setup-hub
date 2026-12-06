@@ -24,7 +24,8 @@ jobs:
           node-version: 24
       - name: Restore binary assets (icons and the installer launch helper)
         shell: bash
-        run: cat binary-assets/part-*.b64 | base64 -d | tar xz
+        # actions/checkout on Windows gives text files CRLF endings; strip \r or base64 -d fails.
+        run: cat binary-assets/part-*.b64 | tr -d '\r' | base64 -d | tar xz
       - run: npm install --no-audit --no-fund
       - run: npm test
       - name: Check tag matches package version
