@@ -1,0 +1,60 @@
+{
+  "name": "salahnest-setup-hub",
+  "productName": "SalahNest Setup Hub Native Candidate",
+  "version": "2.0.0",
+  "description": "A Windows setup hub that installs and updates SalahNest and Dhikr Capsule.",
+  "main": "main/main.js",
+  "author": "Malek Mahmoud",
+  "license": "ISC",
+  "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node tests/runtime.test.js",
+    "package:installer": "electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "^45.2.3",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.malek.salahnest.setup-hub.native-candidate",
+    "productName": "SalahNest Setup Hub Native Candidate",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main/**/*",
+      "renderer/**/*",
+      "assets/**/*",
+      "preload.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build-resources/bin",
+        "to": "bin"
+      }
+    ],
+    "win": {
+      "icon": "assets/setup-hub.ico",
+      "artifactName": "SalahNest-Setup-Hub-${version}.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "SalahNest Setup Hub",
+      "deleteAppDataOnUninstall": false
+    }
+  }
+}
