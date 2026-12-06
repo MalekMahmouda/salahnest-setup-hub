@@ -1,0 +1,62 @@
+name: Setup Hub release
+
+# Manual. Runs the tests, builds the unsigned NSIS installer on a GitHub Windows
+# runner and publishes it as a GitHub release marked Latest. Free: public repo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (must match package.json version)"
+        type: string
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Restore binary assets (icons and the installer launch helper)
+        shell: bash
+        run: cat binary-assets/part-*.b64 | base64 -d | tar xz
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - name: Check tag matches package version
+        shell: bash
+        run: |
+          v=$(node -p "require('./package.json').version")
+          [ "v$v" = "${{ inputs.tag }}" ] || { echo "Tag ${{ inputs.tag }} does not match package version $v"; exit 1; }
+      - name: Build installer
+        run: npm run package:installer -- --publish never
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      - name: Checksum
+        shell: bash
+        run: |
+          cd dist
+          ls -la *.exe
+          for f in SalahNest-Setup-Hub-*.exe; do sha256sum "$f" | awk '{print $1}' > "$f.sha256"; done
+          cat *.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: SalahNest-Setup-Hub
+          path: |
+            dist/SalahNest-Setup-Hub-*.exe
+            dist/SalahNest-Setup-Hub-*.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish release (Latest)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" dist/SalahNest-Setup-Hub-*.exe dist/SalahNest-Setup-Hub-*.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "SalahNest Setup Hub $TAG" --notes-file RELEASE-NOTES.md
