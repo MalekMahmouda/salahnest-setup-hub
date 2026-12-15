@@ -38,6 +38,11 @@ const ar = {
   'Checking': 'جارٍ التحقق', 'Could not check': 'تعذّر التحقق', 'Installed (version unknown)': 'مثبّت (الإصدار غير معروف)',
   'Install': 'تثبيت', 'Update': 'تحديث', 'Open': 'فتح', 'Retry': 'إعادة المحاولة', 'Reinstall': 'إعادة التثبيت', 'Open folder': 'فتح المجلد', 'Releases': 'الإصدارات',
   'What is new': 'ما الجديد', 'Not installed yet': 'غير مثبّت بعد', 'Unknown': 'غير معروف', 'Checking GitHub': 'جارٍ التحقق من GitHub',
+  'Could not detect installed apps': 'تعذّر الكشف عن التطبيقات المثبتة',
+  'Detecting': 'جارٍ الكشف', 'Detecting installed apps…': 'جارٍ الكشف عن التطبيقات المثبتة…',
+  'Could not confirm installed versions': 'تعذّر تأكيد الإصدارات المثبتة',
+  'Refresh to check again.': 'حدّث الصفحة لإعادة التحقق.',
+  'Could not verify all updates': 'تعذّر التحقق من كل التحديثات',
   'Pre-release': 'إصدار تجريبي', 'Unsigned installer: Windows SmartScreen may warn. Choose More info, then Run anyway.': 'المُثبّت غير موقّع: قد يعرض Windows تحذير SmartScreen. اختر مزيد من المعلومات ثم تشغيل على أي حال.',
   'Ready.': 'جاهز.', 'Update all': 'تحديث الكل', 'Everything is up to date': 'كل شيء محدّث', 'Checking for updates': 'جارٍ التحقق من التحديثات',
   'Could not reach GitHub': 'تعذّر الوصول إلى GitHub', 'Nothing installed yet': 'لا يوجد شيء مثبّت بعد',
@@ -87,18 +92,20 @@ function statusOf(def) {
   const info = infoFor(def.kind);
   const release = info?.Release || null;
   const installed = Boolean(app.ExecutablePath);
-  const known = installed && app.Version && app.Version !== 'unknown';
+  const known = installed && Boolean(parseVer(app.Version));
   const progress = state.progress[def.kind];
   const working = progress && BUSY_PHASES.includes(progress.Phase);
   let key, tone, action;
   if (working) { key = progress.Phase === 'CHECKING' ? 'Checking' : progress.Phase === 'DOWNLOADING' ? 'Downloading' : progress.Phase === 'VERIFYING' ? 'Verifying' : 'Installing'; tone = 'info busy'; action = null; }
+  else if (state.data?.discoveryError) { key = 'Could not check'; tone = 'warn'; action = installed ? 'open' : null; }
+  else if (state.data?.discoveryPending && !state.apps.length) { key = 'Detecting'; tone = 'info busy'; action = null; }
   else if (!info && !state.data?.reviewMode) { key = installed ? 'Installed' : 'Checking'; tone = installed ? 'ok' : 'info busy'; action = installed ? 'open' : null; }
   else if (!release && info?.Error) { key = installed ? 'Installed' : 'Could not check'; tone = installed ? 'ok' : 'err'; action = installed ? 'open' : 'retry'; }
   else if (!installed) { key = 'Not installed'; tone = ''; action = release ? 'install' : 'retry'; }
   else if (!known) { key = 'Installed (version unknown)'; tone = 'ok'; action = 'open'; }
   else if (release && cmpVer(release.Version, app.Version) > 0) { key = 'Update available'; tone = 'warn'; action = 'update'; }
   else { key = 'Up to date'; tone = 'ok'; action = 'open'; }
-  return { app, info, release, installed, known, working, key, tone, action };
+  return { app, info, release, installed, known, working, discovering: Boolean(state.data?.discoveryPending && !state.apps.length), key, tone, action };
 }
 
 /* ---------- render ---------- */
@@ -134,8 +141,8 @@ function buildCard(def) {
 
   const facts = el('dl', 'facts');
   facts.style.margin = '0';
-  const installedVal = s.installed ? (s.known ? `v${appFor(def.kind).Version}` : t('Unknown')) : t('Not installed yet');
-  facts.append(factCell(t('Installed'), installedVal, s.installed ? '' : ''));
+  const installedVal = s.discovering ? null : s.installed ? (s.known ? `v${appFor(def.kind).Version}` : t('Unknown')) : state.data?.discoveryError ? t('Unknown') : t('Not installed yet');
+  facts.append(factCell(t('Installed'), installedVal, s.discovering ? t('Detecting installed apps…') : ''));
   const rel = s.release;
   if (!s.info && !state.data?.reviewMode) facts.append(factCell(t('Latest'), null, t('Checking GitHub')));
   else if (rel) facts.append(factCell(t('Latest'), `v${rel.Version}`, [fmtDate(rel.PublishedAt), fmtSize(rel.Size) && `\u2066${fmtSize(rel.Size)}\u2069`, rel.IsPrerelease ? t('Pre-release') : ''].filter(Boolean).join(' · ')));
@@ -184,7 +191,7 @@ function buildCard(def) {
   else if (s.action === 'retry') actions.append(mk('primary', t('Retry'), 'retry', state.busy));
   if (!rel && s.info?.Error && s.installed) actions.append(mk('', t('Retry'), 'retry', state.busy));
   if (s.installed) actions.append(mk('', t('Open folder'), 'folder', false));
-  if (s.installed && s.action === 'open' && rel) actions.append(mk('', t('Reinstall'), 'install', locked));
+  if (s.known && s.action === 'open' && rel && cmpVer(rel.Version, s.app.Version) === 0 && !s.info?.Error) actions.append(mk('', t('Reinstall'), 'install', locked));
   actions.append(el('span', 'spacer'));
   actions.append(mk('', t('Releases'), 'release', Boolean(state.data?.reviewMode)));
   card.append(actions);
@@ -202,12 +209,17 @@ function renderSummary() {
   const infos = state.releases ? Object.values(state.releases) : [];
   const failed = infos.length && infos.every(i => i.Error && !i.Release);
   const installedCount = state.apps.filter(a => a.ExecutablePath).length;
+  const unknownInstalled = APPS.filter(def => { const a = appFor(def.kind); return Boolean(a.ExecutablePath) && !parseVer(a.Version); });
   const active = Object.values(state.progress).find(p => BUSY_PHASES.includes(p.Phase) && p.Phase !== 'CHECKING');
   if (active) { title = active.Message || t('Checking for updates'); dot.classList.add('busy'); detail = ' '; }
   else if (anyBusy) { title = t('Checking for updates'); dot.classList.add('busy'); }
+  else if (state.data?.discoveryError) { title = t('Could not detect installed apps'); dot.classList.add('warn'); detail = t('Refresh to check again.'); }
+  else if (state.data?.discoveryPending) { title = t('Detecting installed apps…'); dot.classList.add('busy'); }
   else if (!state.releases && !state.data?.reviewMode) { title = t('Checking for updates'); dot.classList.add('busy'); }
   else if (failed) { title = t('Could not reach GitHub'); dot.classList.add('err'); detail = infos[0].Error; }
   else if (updates.length) { title = updates.length === 1 ? `1 ${t('Update available').toLowerCase()}` : `${updates.length} ${t('Update available').toLowerCase()}`; dot.classList.add('warn'); detail = updates.map(def => `${def.name} v${appFor(def.kind).Version} → v${infoFor(def.kind).Release.Version}`).join('  ·  '); }
+  else if (unknownInstalled.length) { title = t('Could not confirm installed versions'); dot.classList.add('warn'); detail = t('Refresh to check again.'); }
+  else if (state.apps.some(a => a.ExecutablePath && (!state.releases?.[a.Kind]?.Release || state.releases[a.Kind].Error))) { title = t('Could not verify all updates'); dot.classList.add('warn'); detail = t('Refresh to check again.'); }
   else if (!installedCount) { title = t('Nothing installed yet'); }
   else { title = t('Everything is up to date'); dot.classList.add('ok'); }
   const times = infos.map(i => Date.parse(i.CheckedAt || '')).filter(Number.isFinite);
