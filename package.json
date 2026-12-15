@@ -1,7 +1,7 @@
 {
   "name": "salahnest-setup-hub",
   "productName": "SalahNest Setup Hub Native Candidate",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "A Windows setup hub that installs and updates SalahNest and Dhikr Capsule.",
   "main": "main/main.js",
   "author": "Malek Mahmoud",
@@ -9,12 +9,13 @@
   "type": "commonjs",
   "scripts": {
     "start": "electron .",
-    "test": "node tests/runtime.test.js",
+    "test": "node tests/runtime.test.js && node tests/renderer.test.js",
     "package:installer": "electron-builder --win nsis"
   },
   "devDependencies": {
     "electron": "^45.2.3",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "jsdom": "^31.3.0"
   },
   "build": {
     "appId": "com.malek.salahnest.setup-hub.native-candidate",
