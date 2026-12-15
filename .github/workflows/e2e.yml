@@ -1,0 +1,44 @@
+name: Windows runtime checks
+
+# Runs the unit tests plus real-Windows end-to-end checks on every push and PR:
+# installed-app discovery against real reg.exe/PowerShell, and a full app launch
+# that proves the window stays responsive and shows real installed versions.
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-e2e:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Restore binary assets (icons and the installer launch helper)
+        shell: bash
+        # actions/checkout on Windows gives text files CRLF endings; strip \r or base64 -d fails.
+        run: cat binary-assets/part-*.b64 | tr -d '\r' | base64 -d | tar xz
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - name: Discovery on real Windows (registry + exe version fallback)
+        run: node tests/e2e-windows.js
+      - name: App launch on real Windows (responsive window, real versions)
+        shell: bash
+        env:
+          HUB_SHOT: ${{ github.workspace }}/hub-e2e.png
+        run: npx electron tests/e2e-windows-app.js
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: hub-e2e-screenshot
+          path: hub-e2e.png
+          if-no-files-found: warn
+          retention-days: 14
