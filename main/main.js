@@ -86,14 +86,44 @@ function setupFailureMessage(error) {
   return text(`Setup could not be completed: ${error?.message || String(error)}`, `تعذّر إكمال الإعداد: ${error?.message || String(error)}`);
 }
 
-function getApps() {
-  return runtime.discoverApps(settings.DefaultInstallFolder);
+let cachedDiscovery = null;
+let discoveryError = false;
+let appsRefreshPromise = null;
+
+// App discovery (registry scan + exe version probes) always runs in the background.
+// The window's state is read from cache only, so a stalled reg.exe or PowerShell can
+// never block the main process and freeze the window. A finished scan pushes fresh state.
+function refreshApps({ force = false } = {}) {
+  const root = settings.DefaultInstallFolder;
+  if (appsRefreshPromise) return appsRefreshPromise.then(result =>
+    result.root === root ? result : refreshApps({ force: true }));
+  appsRefreshPromise = (async () => {
+    let apps;
+    try {
+      apps = await runtime.getAppsCachedAsync(root, { force });
+      if (root === settings.DefaultInstallFolder) {
+        cachedDiscovery = { root, apps };
+        discoveryError = false;
+      }
+    } catch (error) {
+      if (root === settings.DefaultInstallFolder) discoveryError = true;
+      return { root, apps: [], error };
+    } finally {
+      appsRefreshPromise = null;
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:state-updated', getState());
+    }
+    return { root, apps };
+  })();
+  return appsRefreshPromise;
 }
 
 function getState() {
+  const cachedApps = cachedDiscovery?.root === settings.DefaultInstallFolder ? cachedDiscovery.apps : null;
   return {
     settings,
-    apps: getApps(),
+    apps: cachedApps || [],
+    discoveryPending: !cachedApps && !discoveryError,
+    discoveryError,
     version: APP_VERSION,
     productName: PRODUCT_NAME,
     reviewMode: REVIEW_MODE,
@@ -232,20 +262,20 @@ async function checkAndApplyUpdates({ force = false, manual = false } = {}) {
   }
   if (updateBusy) return { busy: true, message: text('An update check is already running.', 'يجري التحقق من التحديثات بالفعل.') };
   if (!dueForSchedule(force, manual)) return { skipped: true, message: '' };
-  const installed = getApps().filter(item => item.IsInstalled && item.Version && item.Version !== 'unknown');
-  if (!installed.length) {
-    settings.LastAutoUpdateCheckUtc = new Date().toISOString();
-    settings = runtime.saveSettings(settings);
-    const message = text('No installed apps are eligible for automatic update checks.', 'لا توجد تطبيقات مثبتة مؤهلة للتحقق التلقائي من التحديثات.');
-    if (manual || force) { await refreshReleases(true); sendStatus(message, null, 'COMPLETE'); }
-    return { updates: [], message };
-  }
-
   updateBusy = true;
   pendingInstallerPath = null;
-  settings.LastAutoUpdateCheckUtc = new Date().toISOString();
-  settings = runtime.saveSettings(settings);
   try {
+    settings.LastAutoUpdateCheckUtc = new Date().toISOString();
+    settings = runtime.saveSettings(settings);
+    const detection = await refreshApps({ force: true });
+    if (detection.error) throw detection.error;
+    const installed = detection.apps.filter(item => item.IsInstalled && item.Version && item.Version !== 'unknown');
+    if (!installed.length) {
+      const message = text('No installed apps are eligible for automatic update checks.', 'لا توجد تطبيقات مثبتة مؤهلة للتحقق التلقائي من التحديثات.');
+      if (manual || force) { await refreshReleases(true); sendStatus(message, null, 'COMPLETE'); }
+      return { updates: [], message };
+    }
+
     sendStatus(text('Checking published app updates…', 'جارٍ التحقق من تحديثات التطبيقات المنشورة…'), null, 'CHECKING');
     const infos = await refreshReleases(true);
     const updates = runtime.computeUpdates(installed, infos);
@@ -289,7 +319,7 @@ async function checkAndApplyUpdates({ force = false, manual = false } = {}) {
     }
     const result = await runtime.applyUpdatesAsync(updates, { report: sendProgress });
     sendStatus(result.Message, null, result.Skipped.length ? 'SKIPPED' : 'COMPLETE');
-    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:state-updated', getState());
+    await refreshApps({ force: true });
     return { updates, ...result };
   } catch (error) {
     const recoveryPath = getRecoveryPath(error);
@@ -339,7 +369,10 @@ function assertActionsAllowed() {
   if (REVIEW_MODE) throw new Error(text('Preview mode disables network, installer and app-launch actions.', 'وضع المعاينة يعطّل الشبكة والتثبيت وتشغيل التطبيقات.'));
 }
 
-ipcMain.handle('hub:get-state', () => getState());
+ipcMain.handle('hub:get-state', () => {
+  void refreshApps();
+  return getState();
+});
 ipcMain.handle('hub:refresh', async () => {
   if (REVIEW_MODE) { await checkAndApplyUpdates({ force: true, manual: true }); return getState(); }
   await checkAndApplyUpdates({ force: true, manual: true });
@@ -353,7 +386,9 @@ ipcMain.handle('hub:save-settings', async (_event, incoming) => {
   }
   if (path.resolve(next.DefaultInstallFolder) !== next.DefaultInstallFolder) throw new Error(text('Please choose a valid install folder.', 'يرجى اختيار مجلد تثبيت صالح.'));
   if (!REVIEW_MODE && next.StartOnLogin !== settings.StartOnLogin) setLoginAtStartup(next.StartOnLogin);
+  const folderChanged = next.DefaultInstallFolder !== settings.DefaultInstallFolder;
   settings = REVIEW_MODE ? next : runtime.saveSettings(next);
+  if (folderChanged) { discoveryError = false; void refreshApps({ force: true }); }
   try { nativeTheme.themeSource = settings.Theme === 'Dark' ? 'dark' : settings.Theme === 'Light' ? 'light' : 'system'; } catch { }
   updateTray();
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:state-updated', getState());
@@ -384,7 +419,8 @@ ipcMain.handle('hub:open-release', async (_event, kind, url) => {
   await shell.openExternal(target);
 });
 ipcMain.handle('hub:open-folder', async (_event, kind) => {
-  const appInfo = getApps().find(item => item.Kind === kind);
+  const apps = (await refreshApps()).apps;
+  const appInfo = apps.find(item => item.Kind === kind);
   if (!appInfo?.ExecutablePath) throw new Error(text('No installed app folder was found.', 'لم يتم العثور على مجلد لتطبيق مثبت.'));
   const result = await shell.openPath(path.dirname(appInfo.ExecutablePath));
   if (result) throw new Error(result);
@@ -422,7 +458,8 @@ ipcMain.handle('hub:open-retained-installer-folder', async () => {
 });
 ipcMain.handle('hub:open-app', async (_event, kind) => {
   assertActionsAllowed();
-  const appInfo = getApps().find(item => item.Kind === kind);
+  const apps = (await refreshApps()).apps;
+  const appInfo = apps.find(item => item.Kind === kind);
   if (!appInfo?.ExecutablePath) throw new Error(text('No installed app folder was found.', 'لم يتم العثور على مجلد لتطبيق مثبت.'));
   const child = spawn(appInfo.ExecutablePath, [], { detached: true, windowsHide: true, shell: false, stdio: 'ignore' });
   child.once('error', error => sendStatus(text(`Could not open ${APP_LABELS[kind]}: ${error.message}`, `تعذّر فتح ${APP_LABELS[kind]}: ${error.message}`), kind, 'ERROR'));
@@ -432,10 +469,13 @@ ipcMain.handle('hub:install-latest', async (_event, kind) => {
   assertActionsAllowed();
   if (!Object.values(AppKind).includes(kind)) throw new Error('Unsupported application.');
   return withBusy(text(`Preparing ${APP_LABELS[kind]} installer…`, `جارٍ تجهيز مُثبّت ${APP_LABELS[kind]}…`), async () => {
-    const installDirectory = runtime.getAppInstallDirectory(kind, getApps(), settings.DefaultInstallFolder);
+    const detection = await refreshApps({ force: true });
+    if (detection.error) throw detection.error;
+    const installDirectory = runtime.getAppInstallDirectory(kind, detection.apps, settings.DefaultInstallFolder);
     const includePrereleases = settings.IncludePrereleases;
     const progress = { report: sendProgress };
     await runtime.installLatestAsync(kind, includePrereleases, installDirectory, progress);
+    await refreshApps({ force: true });
     sendProgress({ Kind: kind, Phase: 'COMPLETE', Percent: 100, Message: text(`${APP_LABELS[kind]} is ready.`, `${APP_LABELS[kind]} جاهز.`) });
     return getState();
   });
@@ -448,6 +488,7 @@ app.whenReady().then(() => {
   try { nativeTheme.themeSource = settings.Theme === 'Dark' ? 'dark' : settings.Theme === 'Light' ? 'light' : 'system'; } catch { }
   updateTray();
   createWindow(false);
+  void refreshApps({ force: true });
   startScheduleTimer();
   startInitialUpdateCheck();
 }).catch(error => {
