@@ -5,7 +5,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 
@@ -94,19 +94,42 @@ function extractSha256(text) {
   return match ? match[1].toLowerCase() : '';
 }
 
-function registryQuery(key, valueName) {
-  if (process.platform !== 'win32') return '';
-  try {
-    const result = spawnSync('reg.exe', ['query', key, '/v', valueName], {
-      encoding: 'utf8', windowsHide: true, timeout: 6000
+// Runs reg.exe without ever blocking the main process. Resolves '' on any failure,
+// including timeouts, so a stalled registry query can never freeze the window.
+function runRegistryQuery(args, timeoutMs) {
+  if (process.platform !== 'win32') return Promise.resolve('');
+  return new Promise(resolve => {
+    let child;
+    try {
+      child = spawn('reg.exe', args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { resolve(''); return; }
+    let out = '';
+    let done = false;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => { try { child.kill(); } catch { } finish(''); }, timeoutMs);
+    if (timer.unref) timer.unref();
+    child.stdout.on('data', chunk => {
+      out += chunk.toString('utf8');
+      if (out.length > 8 * 1024 * 1024) { try { child.kill(); } catch { } }
     });
-    if (result.error || result.status !== 0) return '';
-    const escaped = valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const line = String(result.stdout || '').split(/\r?\n/).find(row => new RegExp(`^\\s*${escaped}\\s+REG_(?:SZ|EXPAND_SZ)\\s+`, 'i').test(row));
-    if (!line) return '';
-    const match = line.match(/\s+REG_(?:SZ|EXPAND_SZ)\s+(.*)$/i);
-    return match ? expandEnvironmentVariables(match[1].trim()) : '';
-  } catch { return ''; }
+    child.once('error', () => finish(''));
+    child.once('close', code => finish(code === 0 ? out : ''));
+  });
+}
+
+async function registryQuery(key, valueName) {
+  const stdout = await runRegistryQuery(['query', key, '/v', valueName], 6000);
+  if (!stdout) return '';
+  const escaped = valueName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const line = String(stdout).split(/\r?\n/).find(row => new RegExp(`^\\s*${escaped}\\s+REG_(?:SZ|EXPAND_SZ)\\s+`, 'i').test(row));
+  if (!line) return '';
+  const match = line.match(/\s+REG_(?:SZ|EXPAND_SZ)\s+(.*)$/i);
+  return match ? expandEnvironmentVariables(match[1].trim()) : '';
 }
 
 function registryValueFromText(valueText, name) {
@@ -115,35 +138,72 @@ function registryValueFromText(valueText, name) {
   return match ? expandEnvironmentVariables(match[1].trim()) : '';
 }
 
+// Pure parser for `reg query <uninstall-root> /s` output, kept separate so tests can
+// feed it real-world reg.exe transcripts without spawning anything.
+function parseUninstallScanText(text) {
+  const entries = [];
+  let current = null;
+  for (const line of String(text || '').split(/\r?\n/)) {
+    if (/^HKEY_/i.test(line.trim())) {
+      if (current && current.DisplayName) entries.push(current);
+      current = { Key: line.trim(), DisplayName: '', InstallLocation: '', DisplayIcon: '', DisplayVersion: '' };
+      continue;
+    }
+    if (!current) continue;
+    for (const field of ['DisplayName', 'InstallLocation', 'DisplayIcon', 'DisplayVersion']) {
+      const value = registryValueFromText(line, field);
+      if (value) current[field] = value;
+    }
+  }
+  if (current && current.DisplayName) entries.push(current);
+  return entries;
+}
+
 function scanUninstallEntries() {
-  if (process.platform !== 'win32') return [];
+  if (process.platform !== 'win32') return Promise.resolve([]);
   const roots = [
     'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
     'HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
     'HKLM\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall'
   ];
-  const entries = [];
-  for (const root of roots) {
+  // The three hive scans run in parallel and each is time-boxed, so even a stalled
+  // reg.exe resolves (empty) instead of hanging startup.
+  return Promise.all(roots.map(root => runRegistryQuery(['query', root, '/s'], 12000)))
+    .then(texts => texts.flatMap(parseUninstallScanText));
+}
+
+// Reads the version embedded in an .exe's own version resource. Used when the
+// registry has no DisplayVersion (or the scan failed), so an installed app whose
+// executable carries version info is never reported as "unknown" without a try.
+// The path travels through an environment variable, never through command text.
+function readExeVersion(exePath, timeoutMs = 8000) {
+  if (process.platform !== 'win32' || typeof exePath !== 'string' || !exePath.trim()) return Promise.resolve('');
+  return new Promise(resolve => {
+    let child;
     try {
-      const result = spawnSync('reg.exe', ['query', root, '/s'], { encoding: 'utf8', windowsHide: true, timeout: 12000, maxBuffer: 8 * 1024 * 1024 });
-      if (result.error || result.status !== 0) continue;
-      let current = null;
-      for (const line of String(result.stdout || '').split(/\r?\n/)) {
-        if (/^HKEY_/i.test(line.trim())) {
-          if (current && current.DisplayName) entries.push(current);
-          current = { Key: line.trim(), DisplayName: '', InstallLocation: '', DisplayIcon: '', DisplayVersion: '' };
-          continue;
-        }
-        if (!current) continue;
-        for (const field of ['DisplayName', 'InstallLocation', 'DisplayIcon', 'DisplayVersion']) {
-          const value = registryValueFromText(line, field);
-          if (value) current[field] = value;
-        }
-      }
-      if (current && current.DisplayName) entries.push(current);
-    } catch { }
-  }
-  return entries;
+      child = spawn('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '$v = (Get-Item -LiteralPath $env:SALAHNEST_HUB_EXE_PROBE).VersionInfo; if ($v.ProductVersion) { $v.ProductVersion } elseif ($v.FileVersion) { $v.FileVersion }'
+      ], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, SALAHNEST_HUB_EXE_PROBE: exePath } });
+    } catch { resolve(''); return; }
+    let out = '';
+    let done = false;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => { try { child.kill(); } catch { } finish(''); }, timeoutMs);
+    if (timer.unref) timer.unref();
+    child.stdout.on('data', chunk => { out += chunk.toString('utf8'); });
+    child.once('error', () => finish(''));
+    child.once('close', code => {
+      if (code !== 0) return finish('');
+      const parsed = parseNumericVersion(out.trim());
+      finish(parsed ? parsed.text : '');
+    });
+  });
 }
 
 function resolveDisplayIcon(value) {
@@ -154,10 +214,10 @@ function resolveDisplayIcon(value) {
   return expandEnvironmentVariables(result);
 }
 
-function firstExisting(candidates) {
+async function firstExisting(candidates) {
   for (const candidate of candidates) {
     if (!candidate) continue;
-    try { if (fs.statSync(candidate).isFile()) return path.resolve(candidate); } catch { }
+    try { if ((await fsp.stat(candidate)).isFile()) return path.resolve(candidate); } catch { }
   }
   return '';
 }
@@ -214,7 +274,9 @@ class HubRuntime {
     this.spawnImpl = options.spawnImpl || spawn;
     this.scanUninstallEntries = options.scanUninstallEntries || scanUninstallEntries;
     this.registryQuery = options.registryQuery || registryQuery;
+    this.readExeVersion = options.readExeVersion || readExeVersion;
     this._releaseCache = new Map();
+    this._appsCache = null;
     this.hubInstallDirectory = path.resolve(options.hubInstallDirectory || path.dirname(process.execPath));
     if (typeof this.fetch !== 'function') throw new Error('This Electron runtime does not provide fetch().');
   }
@@ -287,10 +349,13 @@ class HubRuntime {
     return false;
   }
 
-  discoverApps(defaultRoot) {
+  async discoverApps(defaultRoot) {
     const localPrograms = path.join(localAppData(), 'Programs');
     const programRoots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean);
-    const uninstallEntries = this.scanUninstallEntries();
+    const [uninstallEntries, wpfRegDir] = await Promise.all([
+      this.scanUninstallEntries().catch(() => []),
+      this.registryQuery('HKCU\\Software\\Dhikr Capsule WPF', 'InstallDir').catch(() => '')
+    ]);
     const defaultBase = path.resolve(expandEnvironmentVariables(defaultRoot || localPrograms));
     const salahEntries = matchingUninstallEntries(uninstallEntries, AppKind.SalahNest);
     const entryExeCandidates = (entries, kind) => entries.flatMap(entry => [
@@ -307,37 +372,57 @@ class HubRuntime {
       ...entryExeCandidates(salahEntries, AppKind.SalahNest),
       ...fallbackCandidates(AppKind.SalahNest, [...programRoots, localPrograms, defaultBase])
     ];
-    const salahPath = firstExisting(salahCandidates);
-    const salahEntry = salahEntries.find(entry => entryExeCandidates([entry], AppKind.SalahNest)
-      .some(candidate => salahPath && path.resolve(candidate).toLowerCase() === salahPath.toLowerCase())) || null;
-    const salahVersion = salahPath ? (salahEntry?.DisplayVersion || 'unknown') : '';
-
-    const wpfRegDir = this.registryQuery('HKCU\\Software\\Dhikr Capsule WPF', 'InstallDir');
     const wpfCandidates = [
       expectedExecutablePath(wpfRegDir && path.join(expandEnvironmentVariables(wpfRegDir), APP_IDENTITIES[AppKind.DhikrCapsuleWpf].ExecutableName), AppKind.DhikrCapsuleWpf),
       ...entryExeCandidates(matchingUninstallEntries(uninstallEntries, AppKind.DhikrCapsuleWpf), AppKind.DhikrCapsuleWpf),
       ...fallbackCandidates(AppKind.DhikrCapsuleWpf, [...programRoots, localPrograms, defaultBase])
     ].filter(candidate => candidate && !isSameOrWithinPath(candidate, this.hubInstallDirectory));
-    const wpfPath = firstExisting(wpfCandidates);
-    const wpfEntries = matchingUninstallEntries(uninstallEntries, AppKind.DhikrCapsuleWpf);
-    const wpfEntry = wpfEntries.find(entry => entryExeCandidates([entry], AppKind.DhikrCapsuleWpf)
-      .some(candidate => wpfPath && path.resolve(candidate).toLowerCase() === wpfPath.toLowerCase())) || null;
-    const wpfVersion = wpfPath ? (wpfEntry?.DisplayVersion || 'unknown') : '';
-
-    return [
-      { Kind: AppKind.SalahNest, DisplayName: APP_LABELS.SalahNest, ExecutablePath: salahPath || null, Version: salahVersion, IsInstalled: Boolean(salahPath) },
-      { Kind: AppKind.DhikrCapsuleWpf, DisplayName: APP_LABELS.DhikrCapsuleWpf, ExecutablePath: wpfPath || null, Version: wpfVersion, IsInstalled: Boolean(wpfPath) }
-    ];
+    const detect = async (kind, candidates) => {
+      const exe = await firstExisting(candidates.filter(candidate => !isSameOrWithinPath(candidate, this.hubInstallDirectory)));
+      let version = '';
+      if (exe) {
+        const versionForPath = matchingUninstallEntries(uninstallEntries, kind).find(entry =>
+          parseNumericVersion(entry.DisplayVersion) && entryExeCandidates([entry], kind)
+            .some(candidate => candidate.toLowerCase() === exe.toLowerCase()));
+        const fromExe = versionForPath ? '' : await this.readExeVersion(exe).catch(() => '');
+        version = versionForPath?.DisplayVersion || parseNumericVersion(fromExe)?.text || 'unknown';
+      }
+      return { Kind: kind, DisplayName: APP_LABELS[kind], ExecutablePath: exe || null, Version: version, IsInstalled: Boolean(exe) };
+    };
+    return Promise.all([
+      detect(AppKind.SalahNest, salahCandidates),
+      detect(AppKind.DhikrCapsuleWpf, wpfCandidates)
+    ]);
   }
 
-  isRunning(kind) {
+  // Cached discovery for the window's state: repeated state reads never re-run the
+  // registry scan. force=true (startup, after installs, manual refresh) re-scans.
+  async getAppsCachedAsync(defaultRoot, { force = false, ttlMs = 60000 } = {}) {
+    if (!force && this._appsCache?.root === defaultRoot && this._appsCache && Date.now() - this._appsCache.at < ttlMs) return this._appsCache.value;
+    const value = await this.discoverApps(defaultRoot);
+    this._appsCache = { root: defaultRoot, at: Date.now(), value };
+    return value;
+  }
+
+  async isRunning(kind) {
     if (process.platform !== 'win32') return false;
     const image = APP_IDENTITIES[kind]?.ExecutableName;
     if (!image) return false;
-    try {
-      const result = spawnSync('tasklist.exe', ['/FI', `IMAGENAME eq ${image}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 7000 });
-      return result.status === 0 && String(result.stdout || '').toLowerCase().includes(image.toLowerCase());
-    } catch { return false; }
+    const out = await new Promise(resolve => {
+      let child;
+      try {
+        child = spawn('tasklist.exe', ['/FI', `IMAGENAME eq ${image}`, '/FO', 'CSV', '/NH'], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      } catch { resolve(''); return; }
+      let buf = '';
+      let done = false;
+      const finish = value => { if (done) return; done = true; clearTimeout(timer); resolve(value); };
+      const timer = setTimeout(() => { try { child.kill(); } catch { } finish(''); }, 7000);
+      if (timer.unref) timer.unref();
+      child.stdout.on('data', chunk => { buf += chunk.toString('utf8'); });
+      child.once('error', () => finish(''));
+      child.once('close', code => finish(code === 0 ? buf : ''));
+    });
+    return out.toLowerCase().includes(image.toLowerCase());
   }
 
   async _fetch(url, options = {}, timeoutMs = this.timeoutMs) {
@@ -615,11 +700,11 @@ class HubRuntime {
     let lastDetected = null;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const detectionRoot = installDirectory ? path.dirname(installDirectory) : undefined;
-      const appInfo = this.discoverApps(detectionRoot).find(item => item.Kind === kind);
+      const appInfo = (await this.discoverApps(detectionRoot)).find(item => item.Kind === kind);
       if (appInfo?.ExecutablePath) {
         const expected = parseNumericVersion(expectedVersion);
         const detected = parseNumericVersion(appInfo.Version);
-        if (!expected || !detected || compareVersions(detected, expected) >= 0) {
+        if (!expected || (detected && compareVersions(detected, expected) >= 0)) {
           progress?.report({
             Kind: kind,
             Phase: 'VERIFYING',
@@ -664,7 +749,7 @@ class HubRuntime {
     const completed = [];
     const skipped = [];
     for (const update of updates || []) {
-      if (this.isRunning(update.Kind)) {
+      if (await this.isRunning(update.Kind)) {
         skipped.push(`${APP_LABELS[update.Kind]} (currently running)`);
         progress?.report({ Kind: update.Kind, Phase: 'SKIPPED', Percent: 100, Message: `${APP_LABELS[update.Kind]} is running; update deferred.` });
         continue;
@@ -700,6 +785,7 @@ module.exports = {
   parseNumericVersion,
   compareVersions,
   extractSha256,
+  parseUninstallScanText,
   RELEASE_PAGES,
   expandEnvironmentVariables
 };
