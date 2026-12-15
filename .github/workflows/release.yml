@@ -1,63 +1,208 @@
 name: Setup Hub release
 
-# Manual. Runs the tests, builds the unsigned NSIS installer on a GitHub Windows
-# runner and publishes it as a GitHub release marked Latest. Free: public repo.
-
+# Manual. Publish only the installer that passed the real Windows upgrade and launch check.
 on:
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag to publish (must match package.json version)"
         type: string
-        default: "v2.0.0"
+        required: true
+        default: "v2.0.1"
 
 permissions:
   contents: write
 
+concurrency:
+  group: setup-hub-release
+  cancel-in-progress: false
+
 jobs:
   exe:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - name: Restore binary assets (icons and the installer launch helper)
-        shell: bash
-        # actions/checkout on Windows gives text files CRLF endings; strip \r or base64 -d fails.
-        run: cat binary-assets/part-*.b64 | tr -d '\r' | base64 -d | tar xz
-      - run: npm install --no-audit --no-fund
-      - run: npm test
       - name: Check tag matches package version
         shell: bash
         run: |
           v=$(node -p "require('./package.json').version")
-          [ "v$v" = "${{ inputs.tag }}" ] || { echo "Tag ${{ inputs.tag }} does not match package version $v"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$TAG" == "v$v" ]]
+      - name: Restore binary assets (icons and the installer launch helper)
+        shell: bash
+        run: cat binary-assets/part-*.b64 | tr -d '\r' | base64 -d | tar xz
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
       - name: Build installer
         run: npm run package:installer -- --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-      - name: Checksum
+      - name: Save checksum of the exact installer to test
         shell: bash
         run: |
           cd dist
-          ls -la *.exe
-          for f in SalahNest-Setup-Hub-*.exe; do sha256sum "$f" | awk '{print $1}' > "$f.sha256"; done
-          cat *.sha256
+          file="SalahNest-Setup-Hub-${TAG#v}.exe"
+          sha256sum "$file" > tested.sha256
+          awk '{print $1}' tested.sha256 > "$file.sha256"
+          cat tested.sha256
+      - name: Fetch the published 2.0.0 baseline for the upgrade test
+        shell: bash
+        run: |
+          curl --fail --location --retry 2 -o baseline.exe https://github.com/MalekMahmouda/salahnest-setup-hub/releases/download/v2.0.0/SalahNest-Setup-Hub-2.0.0.exe
+          echo '369aa810a1f8ade1e9d3b5f9c676a0dca210227a69db2a487c3e8b042df7b56a  baseline.exe' | sha256sum --check
+      - name: Run the NSIS upgrade and verify the installed app on Windows
+        shell: bash
+        run: |
+          node <<'JS'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const os = require('node:os');
+          const { execFileSync, spawn } = require('node:child_process');
+          const { setTimeout: sleep } = require('node:timers/promises');
+          const { parseNumericVersion } = require('./main/runtime');
+          assert.equal(process.platform, 'win32');
+          const pkg = require('./package.json');
+          const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-nsis-'));
+          const install = path.join(root, 'app');
+          const installedExe = path.join(install, `${pkg.build.productName}.exe`);
+          const helper = path.join(install, 'resources', 'bin', 'installer-launch-helper.exe');
+          const local = path.join(root, 'LocalAppData');
+          const appSettings = path.join(local, pkg.build.productName);
+          const regRoot = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall';
+          const salahKey = `${regRoot}\\HubNSISTestSalahNest`;
+          const dhikrKey = `${regRoot}\\HubNSISTestDhikr`;
+          const ps = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+          const exec = (program, args, env = process.env) => execFileSync(program, args, { env, encoding: 'utf8', timeout: 120000, windowsHide: true }).trim();
+          const psRun = (script, values) => exec(ps, ['-NoProfile', '-NonInteractive', '-Command', script], { ...process.env, ...values });
+          const peVersion = file => psRun('$v=(Get-Item -LiteralPath $env:HUB_PE).VersionInfo; if ($v.ProductVersion) { $v.ProductVersion } else { $v.FileVersion }', { HUB_PE: file });
+          function installExe(file) {
+            // NSIS requires /D= to be the last argument, even when the directory includes spaces.
+            psRun('$p = Start-Process -FilePath $env:HUB_INSTALLER -ArgumentList ("/S /D=" + $env:HUB_DEST) -Wait -PassThru; if($p.ExitCode -ne 0) { exit $p.ExitCode }', { HUB_INSTALLER: path.resolve(file), HUB_DEST: install });
+            assert.ok(fs.existsSync(installedExe), 'installer must put an app EXE on disk');
+          }
+          function fixture(key, dirName, exeName, values) {
+            const file = path.join(root, dirName, exeName);
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.copyFileSync(ps, file);
+            for (const [name, value] of Object.entries({ ...values, DisplayIcon: file, InstallLocation: path.dirname(file) })) {
+              exec('reg.exe', ['add', key, '/v', name, '/t', 'REG_SZ', '/d', value, '/f']);
+            }
+            return file;
+          }
+          async function inspectApp() {
+            const loopback = 'http://127.0.0.1:19265/json/list';
+            let child, ws;
+            try {
+              child = spawn(installedExe, ['--remote-debugging-address=127.0.0.1', '--remote-debugging-port=19265'], {
+                cwd: install, env: { ...process.env, LOCALAPPDATA: local, SALAHNEST_SETUP_HUB_REVIEW: '0' }, stdio: 'ignore'
+              });
+              let spawnError;
+              child.on('error', error => { spawnError = error; });
+              let target;
+              for (let i = 0; i < 60 && !target; i++) {
+                if (spawnError) throw spawnError;
+                assert.equal(child.exitCode, null, 'installed app exited before showing its window');
+                try {
+                  const response = await fetch(loopback, { signal: AbortSignal.timeout(1000) });
+                  if (response.ok) target = (await response.json()).find(page => page.type === 'page' && page.url.endsWith('/renderer/index.html'));
+                } catch { }
+                if (!target) await sleep(500);
+              }
+              assert.ok(target, 'installed Electron renderer did not start');
+              ws = new WebSocket(target.webSocketDebuggerUrl);
+              await new Promise((resolve, reject) => {
+                const t = setTimeout(() => reject(new Error('Cannot attach to the installed renderer')), 5000);
+                ws.addEventListener('open', () => { clearTimeout(t); resolve(); }, { once: true });
+                ws.addEventListener('error', () => { clearTimeout(t); reject(new Error('Renderer connection failed')); }, { once: true });
+              });
+              let sequence = 0;
+              function request(method, params = {}, timeout = 3000) {
+                return new Promise((resolve, reject) => {
+                  const id = ++sequence;
+                  const timer = setTimeout(() => { ws.removeEventListener('message', receive); reject(new Error(`${method} did not respond`)); }, timeout);
+                  function receive(event) {
+                    const result = JSON.parse(event.data);
+                    if (result.id !== id) return;
+                    clearTimeout(timer);
+                    ws.removeEventListener('message', receive);
+                    if (result.error) reject(new Error(JSON.stringify(result.error))); else resolve(result.result);
+                  }
+                  ws.addEventListener('message', receive);
+                  ws.send(JSON.stringify({ id, method, params }));
+                });
+              }
+              let ui;
+              for (let i = 0; i < 60; i++) {
+                const res = await request('Runtime.evaluate', {
+                  awaitPromise: true, returnByValue: true,
+                  expression: `window.hub ? window.hub.getState().then(state => ({
+                    version: state.version, pending: state.discoveryPending, review: state.reviewMode,
+                    label: document.querySelector('#hubVersion')?.textContent,
+                    cards: [...document.querySelectorAll('.card')].map(el => ({ kind: el.dataset.kind, installed: el.querySelector('.fact dd')?.textContent.trim() }))
+                  })) : null`
+                });
+                assert.ok(!res.exceptionDetails, 'renderer failed');
+                ui = res.result.value;
+                if (ui && !ui.pending && ui.cards.length === 2 && ui.cards.every(card => card.installed?.startsWith('v'))) break;
+                await sleep(500);
+              }
+              assert.equal(ui?.version, pkg.version);
+              assert.equal(ui.review, false, 'must test production behavior');
+              assert.equal(ui.pending, false, 'Windows discovery did not finish');
+              assert.equal(ui.label, `Setup Hub ${pkg.version}`);
+              assert.deepEqual(ui.cards.map(card => card.kind).sort(), ['DhikrCapsuleWpf', 'SalahNest']);
+              assert.equal(ui.cards.find(card => card.kind === 'SalahNest').installed, 'v9.9.9', 'registry version must appear in the UI');
+              assert.equal(ui.cards.find(card => card.kind === 'DhikrCapsuleWpf').installed, `v${expectedDhikr}`, 'executable version fallback must appear in the UI');
+              console.log('Windows installer upgrade and responsive packaged app passed:', JSON.stringify(ui));
+              const screenshot = await request('Page.captureScreenshot', { format: 'png' }, 10000);
+              fs.writeFileSync('hub-installed-windows.png', Buffer.from(screenshot.data, 'base64'));
+            } finally {
+              if (ws) ws.close();
+              if (child?.pid && child.exitCode === null) {
+                try { exec('taskkill.exe', ['/pid', String(child.pid), '/t', '/f']); } catch { child.kill(); }
+              }
+            }
+          }
+          let expectedDhikr;
+          (async () => {
+            try {
+              installExe('baseline.exe');
+              assert.match(peVersion(installedExe), /^2\.0\.0(?:\.|$)/, 'expected the published 2.0.0 baseline');
+              installExe(path.join('dist', `SalahNest-Setup-Hub-${pkg.version}.exe`));
+              assert.match(peVersion(installedExe), new RegExp(`^${pkg.version.replaceAll('.', '\\.')}($|\\.)`), 'upgrade must replace the baseline binary');
+              assert.ok(fs.statSync(helper).size > 0, 'installer must package the Windows launch helper');
+              fs.mkdirSync(appSettings, { recursive: true });
+              fs.writeFileSync(path.join(appSettings, 'settings.json'), JSON.stringify({ Language: 'English', UpdateCheckMode: 'ManualOnly', KeepInTray: false }));
+              fixture(salahKey, 'SalahNest', 'SalahNest.exe', { DisplayName: 'SalahNest 9.9.9', DisplayVersion: '9.9.9' });
+              const dhikr = fixture(dhikrKey, 'Dhikr Capsule WPF', 'DhikrCapsule.exe', { DisplayName: 'Dhikr Capsule WPF' });
+              expectedDhikr = parseNumericVersion(peVersion(dhikr))?.text;
+              assert.ok(expectedDhikr, 'Dhikr fixture must have a PE version');
+              await inspectApp();
+            } finally {
+              for (const key of [salahKey, dhikrKey]) { try { exec('reg.exe', ['delete', key, '/f']); } catch { } }
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          JS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SalahNest-Setup-Hub
-          path: |
-            dist/SalahNest-Setup-Hub-*.exe
-            dist/SalahNest-Setup-Hub-*.exe.sha256
+          name: installed-windows-evidence
+          path: hub-installed-windows.png
           if-no-files-found: error
           retention-days: 14
-      - name: Publish release (Latest)
+      - name: Verify tested bytes and publish the release (Latest)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
         run: |
-          gh release create "$TAG" dist/SalahNest-Setup-Hub-*.exe dist/SalahNest-Setup-Hub-*.exe.sha256 \
+          (cd dist && sha256sum --check tested.sha256)
+          file="dist/SalahNest-Setup-Hub-${TAG#v}.exe"
+          gh release create "$TAG" "$file" "$file.sha256" \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
             --title "SalahNest Setup Hub $TAG" --notes-file RELEASE-NOTES.md
