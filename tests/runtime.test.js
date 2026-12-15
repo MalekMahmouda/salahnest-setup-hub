@@ -1,8 +1,9 @@
 'use strict';
 const assert = require('node:assert/strict');
 const os = require('node:os');
+const fs = require('node:fs');
 const path = require('node:path');
-const { HubRuntime, compareVersions } = require('../main/runtime');
+const { HubRuntime, compareVersions, parseUninstallScanText } = require('../main/runtime');
 
 const sha = c => c.repeat(64);
 function fakeFetch(map) {
@@ -70,5 +71,109 @@ const make = map => new HubRuntime({ fetchImpl: fakeFetch(map), settingsDirector
   // Settings round trip keeps old files valid and stores the new fields.
   const s = rt.saveSettings({ ...rt.loadSettings(), Theme: 'Dark', Density: 'Compact' });
   assert.equal(rt.loadSettings().Theme, 'Dark'); assert.equal(s.Density, 'Compact');
+
+  // ---- Installed-app discovery ----
+  // A fake on-disk install: exe files under a temp LOCALAPPDATA.
+  const probeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-probe-'));
+  process.env.LOCALAPPDATA = probeRoot;
+  const salahDir = path.join(probeRoot, 'Programs', 'SalahNest');
+  const wpfDir = path.join(probeRoot, 'Programs', 'Dhikr Capsule WPF');
+  fs.mkdirSync(salahDir, { recursive: true });
+  fs.mkdirSync(wpfDir, { recursive: true });
+  const salahExe = path.join(salahDir, 'SalahNest.exe');
+  const wpfExe = path.join(wpfDir, 'DhikrCapsule.exe');
+  fs.writeFileSync(salahExe, 'MZ');
+  fs.writeFileSync(wpfExe, 'MZ');
+
+  // Realistic `reg query <uninstall-root> /s` transcript, as reg.exe prints it,
+  // pointing at the fake installs exactly like the real electron-builder / NSIS
+  // installers do (DisplayName with version, DisplayIcon = the app exe).
+  const regTranscript = '\r\n' +
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\com.malek.prayertimes\r\n' +
+    '    DisplayName    REG_SZ    SalahNest 1.8.0\r\n' +
+    `    DisplayVersion    REG_SZ    1.8.0\r\n` +
+    `    DisplayIcon    REG_SZ    ${salahExe},0\r\n` +
+    `    UninstallString    REG_SZ    "${salahDir}\\Uninstall SalahNest.exe" /currentuser\r\n` +
+    '\r\n' +
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Dhikr Capsule WPF\r\n' +
+    '    DisplayName    REG_SZ    Dhikr Capsule WPF 1.4.0\r\n' +
+    '    DisplayVersion    REG_SZ    1.4.0\r\n' +
+    `    InstallLocation    REG_SZ    ${wpfDir}\r\n` +
+    `    DisplayIcon    REG_SZ    ${wpfExe}\r\n` +
+    '\r\n' +
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SomeOtherApp\r\n' +
+    '    DisplayName    REG_SZ    Unrelated Tool\r\n';
+  const parsed = parseUninstallScanText(regTranscript);
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[0].DisplayName, 'SalahNest 1.8.0');
+  assert.equal(parsed[0].DisplayIcon, `${salahExe},0`);
+  assert.equal(parsed[1].DisplayVersion, '1.4.0');
+
+  const discoveryRuntime = (entries, versionByExe = {}) => new HubRuntime({
+    fetchImpl: fakeFetch({}),
+    settingsDirectory: path.join(probeRoot, 'hub-settings'),
+    resourcesPath: probeRoot,
+    scanUninstallEntries: async () => entries,
+    registryQuery: async () => '',
+    readExeVersion: async exe => versionByExe[path.resolve(exe).toLowerCase()] || ''
+  });
+
+  // 1) Registry entry with DisplayVersion: version comes from the registry.
+  let disc = await discoveryRuntime(parsed).discoverApps(path.join(probeRoot, 'Programs'));
+  assert.equal(disc[0].IsInstalled, true);
+  assert.equal(disc[0].Version, '1.8.0');
+  assert.equal(disc[1].Version, '1.4.0');
+
+  // 2) Entry without DisplayVersion (or a killed scan that returned partial data):
+  //    the version is read from the exe's own version resource instead.
+  const noVersionEntries = parsed.map(e => ({ ...e, DisplayVersion: '' }));
+  disc = await discoveryRuntime(noVersionEntries, {
+    [salahExe.toLowerCase()]: '1.8.0',
+    [wpfExe.toLowerCase()]: '1.4.0.0'
+  }).discoverApps(path.join(probeRoot, 'Programs'));
+  assert.equal(disc[0].Version, '1.8.0');
+  assert.equal(disc[1].Version, '1.4.0.0');
+
+  // 3) The registry scan failed outright (reg.exe killed on timeout): the apps are
+  //    still found via the exe fallback paths, with versions from the exe files.
+  disc = await discoveryRuntime([], {
+    [salahExe.toLowerCase()]: '1.8.0',
+    [wpfExe.toLowerCase()]: '1.4.0'
+  }).discoverApps(path.join(probeRoot, 'Programs'));
+  assert.equal(disc[0].IsInstalled, true);
+  assert.equal(disc[0].Version, '1.8.0');
+  assert.equal(disc[1].IsInstalled, true);
+  assert.equal(disc[1].Version, '1.4.0');
+
+  // 4) No registry data and unreadable exe version: honestly "unknown", never guessed.
+  disc = await discoveryRuntime([]).discoverApps(path.join(probeRoot, 'Programs'));
+  assert.equal(disc[0].IsInstalled, true);
+  assert.equal(disc[0].Version, 'unknown');
+
+  // 5) A registry scan that throws is treated as empty, never fatal.
+  disc = await new HubRuntime({
+    fetchImpl: fakeFetch({}),
+    settingsDirectory: path.join(probeRoot, 'hub-settings'),
+    resourcesPath: probeRoot,
+    scanUninstallEntries: async () => { throw new Error('reg.exe vanished'); },
+    readExeVersion: async () => ''
+  }).discoverApps(path.join(probeRoot, 'Programs'));
+  assert.equal(disc[0].IsInstalled, true);
+
+  // 6) The cache serves repeat reads without re-scanning.
+  let scans = 0;
+  rt = new HubRuntime({
+    fetchImpl: fakeFetch({}),
+    settingsDirectory: path.join(probeRoot, 'hub-settings'),
+    resourcesPath: probeRoot,
+    scanUninstallEntries: async () => { scans += 1; return []; },
+    readExeVersion: async () => ''
+  });
+  await rt.getAppsCachedAsync(path.join(probeRoot, 'Programs'));
+  await rt.getAppsCachedAsync(path.join(probeRoot, 'Programs'));
+  assert.equal(scans, 1);
+  await rt.getAppsCachedAsync(path.join(probeRoot, 'Programs'), { force: true });
+  assert.equal(scans, 2);
+
   console.log('runtime tests passed');
 })().catch(e => { console.error(e); process.exit(1); });
